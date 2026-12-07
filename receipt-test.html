@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiosk Printer and Scanner Test</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 24px; background: #f3f4f6; color: #111; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  h2 { font-size: 22px; margin: 32px 0 8px; }
+  p { font-size: 18px; line-height: 1.4; margin: 8px 0; }
+  button { font-size: 26px; font-weight: bold; padding: 24px 32px; margin: 12px 0; width: 100%;
+           border: 0; border-radius: 12px; background: #1d4ed8; color: #fff; }
+  button:active { background: #1e3a8a; }
+  input { font-size: 24px; padding: 18px; width: 100%; box-sizing: border-box;
+          border: 2px solid #6b7280; border-radius: 12px; }
+  #log { font-family: monospace; font-size: 16px; white-space: pre-wrap; background: #111; color: #d1fae5;
+         padding: 16px; border-radius: 12px; min-height: 120px; margin-top: 12px; }
+  .card { background: #fff; border-radius: 16px; padding: 20px; margin-bottom: 20px; }
+</style>
+</head>
+<body>
+
+<div class="card">
+  <h1>1. Receipt printer test</h1>
+  <p>Tap the button, pick the printer in the popup, tap Connect. A sample receipt prints.</p>
+  <button id="printBtn">PRINT SAMPLE RECEIPT</button>
+  <div id="log">Ready.</div>
+</div>
+
+<div class="card">
+  <h1>2. Barcode scanner test</h1>
+  <p>Tap the box, then hold a barcode or QR code in front of the scanner window.</p>
+  <input id="scanBox" placeholder="Scanned code shows here" autocomplete="off">
+  <p id="scanResult"></p>
+</div>
+
+<script>
+var logEl = document.getElementById('log');
+function log(msg) { logEl.textContent += '\n' + msg; }
+
+function bytes() {
+  var out = [];
+  for (var i = 0; i < arguments.length; i++) {
+    var a = arguments[i];
+    if (typeof a === 'string') { for (var j = 0; j < a.length; j++) out.push(a.charCodeAt(j) & 0xff); }
+    else if (Array.isArray(a)) { for (var k = 0; k < a.length; k++) out.push(a[k]); }
+    else out.push(a);
+  }
+  return out;
+}
+
+function line(left, right, width) {
+  var gap = width - left.length - right.length;
+  if (gap < 1) gap = 1;
+  return left + new Array(gap + 1).join(' ') + right + '\n';
+}
+
+function buildReceipt() {
+  var ESC = 0x1b, GS = 0x1d, W = 32;
+  var now = new Date();
+  var code = 'ORD-000123';
+  var qr = 'https://example.com/order/000123';
+  var qrLen = qr.length + 3;
+  return new Uint8Array(bytes(
+    [ESC, 0x40],                       // reset
+    [ESC, 0x61, 1],                    // center
+    [GS, 0x21, 0x11], 'SAMPLE CAFE\n', // double size
+    [GS, 0x21, 0x00],
+    'TEST RECEIPT - NOT A REAL SALE\n',
+    now.toLocaleString() + '\n',
+    '--------------------------------\n',
+    [ESC, 0x61, 0],                    // left
+    line('1x Nasi Lemak', '8.50', W),
+    line('2x Teh Tarik', '6.00', W),
+    line('1x Roti Canai', '2.50', W),
+    '--------------------------------\n',
+    [ESC, 0x45, 1], line('TOTAL (RM)', '17.00', W), [ESC, 0x45, 0],
+    '\n',
+    [ESC, 0x61, 1],
+    [GS, 0x21, 0x11], 'ORDER 123\n', [GS, 0x21, 0x00],
+    '\n',
+    [GS, 0x68, 80], [GS, 0x77, 2], [GS, 0x48, 2],          // barcode height, width, text below
+    [GS, 0x6b, 73, code.length + 2, 0x7b, 0x42], code,     // CODE128
+    '\n',
+    [GS, 0x28, 0x6b, 4, 0, 49, 65, 50, 0],                 // QR model 2
+    [GS, 0x28, 0x6b, 3, 0, 49, 67, 6],                     // QR size
+    [GS, 0x28, 0x6b, 3, 0, 49, 69, 49],                    // QR error level
+    [GS, 0x28, 0x6b, qrLen & 0xff, qrLen >> 8, 49, 80, 48], qr,
+    [GS, 0x28, 0x6b, 3, 0, 49, 81, 48],                    // QR print
+    '\nPrinter OK\n',
+    '\n\n\n\n',
+    [GS, 0x56, 66, 0]                                      // cut
+  ));
+}
+
+async function printReceipt() {
+  logEl.textContent = 'Starting...';
+  if (!navigator.usb) {
+    log('This browser cannot use USB.');
+    log('Open this page in Google Chrome.');
+    return;
+  }
+  var device;
+  try {
+    device = await navigator.usb.requestDevice({ filters: [] });
+  } catch (e) {
+    log('No device picked.');
+    log('If the popup list was EMPTY, the printer is not on USB (it is serial).');
+    return;
+  }
+  try {
+    log('Picked: ' + (device.productName || 'unknown') + ' (' + device.vendorId.toString(16) + ':' + device.productId.toString(16) + ')');
+    await device.open();
+    if (device.configuration === null) await device.selectConfiguration(1);
+
+    var target = null;
+    device.configuration.interfaces.forEach(function (itf) {
+      itf.alternates.forEach(function (alt) {
+        alt.endpoints.forEach(function (ep) {
+          if (ep.direction === 'out' && ep.type === 'bulk') {
+            var isPrinter = alt.interfaceClass === 7;
+            if (!target || (isPrinter && !target.isPrinter)) {
+              target = { itf: itf.interfaceNumber, alt: alt.alternateSetting, ep: ep.endpointNumber, isPrinter: isPrinter };
+            }
+          }
+        });
+      });
+    });
+    if (!target) { log('That device is not a printer. Pick a different one.'); await device.close(); return; }
+
+    await device.claimInterface(target.itf);
+    if (target.alt !== 0) await device.selectAlternateInterface(target.itf, target.alt);
+    var data = buildReceipt();
+    var result = await device.transferOut(target.ep, data);
+    log('Sent ' + result.bytesWritten + ' bytes, status: ' + result.status);
+    log('DONE. Check the printer.');
+    await device.releaseInterface(target.itf);
+    await device.close();
+  } catch (e) {
+    log('ERROR: ' + e.message);
+    try { await device.close(); } catch (e2) {}
+  }
+}
+
+document.getElementById('printBtn').addEventListener('click', printReceipt);
+
+var scanBox = document.getElementById('scanBox');
+var scanResult = document.getElementById('scanResult');
+scanBox.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') {
+    scanResult.textContent = 'Scanner OK. Last scan: ' + scanBox.value;
+    scanBox.value = '';
+  }
+});
+</script>
+</body>
+</html>
